@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: internal ALB → ECS(EC2 GPU) 서비스. 2단계 부하를 위해 태스크 8개로 기동하고, 최소 6·최대 8로 유지한다
+Description: internal ALB → ECS(EC2 GPU) 서비스. g6.2xlarge 8대에 태스크 8개를 처음부터 끝까지 유지한다
 
 Parameters:
   VpcId: {Type: "AWS::EC2::VPC::Id"}
@@ -12,12 +12,10 @@ Parameters:
   InstanceProfileArn: {Type: String}
   ReferenceImageUri: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
-  # 왜: 1단계는 적어도, 2단계는 1분에 1,000건이다. 기준 이미지는 GPU 1대에서 1분에 약 120건이라 최소 6대가 필요하다.
-  MinTasks: {Type: Number, Default: 6}
-  # 왜: GPU 상한은 8대다. 2단계 1,000건을 받으려면 상한을 8까지 연다.
+  # 왜 8개 고정: 2단계는 1분에 1,000건이다. 기준 이미지가 GPU 1대에서 1분에 약 120건(주최 측 수치)이면 약 8.3대가 필요한데
+  # GPU 상한이 8대라 전부 켜도 약 960건이다. 줄일 여유가 없고, 늘릴 때는 서버와 모델이 뜨는 동안 요청을 놓치므로 최소와 최대를 같게 둔다.
+  MinTasks: {Type: Number, Default: 8}
   MaxTasks: {Type: Number, Default: 8}
-  # 왜: 모델이 올라오는 데 수 분이 걸린다. 처음부터 8개를 띄워 2단계 직전에 대수가 모자라지 않게 한다.
-  StartTasks: {Type: Number, Default: 8}
 
 Resources:
   # ── 보안그룹: 클라이언트 → ALB → 서비스. 호스트는 AWS 엔드포인트로만 나간다 ──
@@ -76,7 +74,8 @@ Resources:
       LaunchTemplateName: !Sub "exam-r${RunId}-gpu"
       LaunchTemplateData:
         ImageId: !Ref EcsGpuAmiId
-        InstanceType: g6.xlarge
+        # 왜 2xlarge: GPU(L4 1개)는 xlarge와 같고 CPU와 메모리가 2배다. 처리량이 CPU에서 막히는지 이번 측정으로 확인한다.
+        InstanceType: g6.2xlarge
         IamInstanceProfile: {Arn: !Ref InstanceProfileArn}
         SecurityGroupIds: [!Ref HostSg]
         MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
@@ -109,7 +108,9 @@ Resources:
       AutoScalingGroupProvider:
         AutoScalingGroupArn: !Ref HostGroup
         ManagedTerminationProtection: DISABLED
-        ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: 4}
+        # 왜: 호스트가 0대면 ECS는 먼저 2대만 띄우고, 다음 증설은 InstanceWarmupPeriod(기본 300초)가 지나야 한다.
+        # 서버 생성 제한이 20분이라 대기를 60초로 줄이고 나머지 6대를 한 번에 띄운다. MaxSize가 8이라 더 뜨지는 않는다.
+        ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: 8, InstanceWarmupPeriod: 60}
   ClusterCapacity:
     Type: AWS::ECS::ClusterCapacityProviderAssociations
     Properties:
@@ -130,8 +131,10 @@ Resources:
       Family: !Sub "exam-r${RunId}-inference"
       NetworkMode: awsvpc
       RequiresCompatibilities: [EC2]
-      Cpu: "3072"
-      Memory: "12288"
+      # 왜: 호스트는 8 vCPU · 32GiB다. OS와 ECS 에이전트 몫으로 1 vCPU를 남긴다.
+      # ECS에 등록되는 메모리는 32GiB보다 작으므로 24GiB만 잡아 배치에 실패하지 않게 한다.
+      Cpu: "7168"
+      Memory: "24576"
       ExecutionRoleArn: !Ref TaskExecutionRoleArn
       ContainerDefinitions:
         - Name: inference
@@ -197,7 +200,7 @@ Resources:
       ServiceName: !Sub "exam-r${RunId}-inference"
       Cluster: !Ref Cluster
       TaskDefinition: !Ref Task
-      DesiredCount: !Ref StartTasks
+      DesiredCount: !Ref MinTasks
       HealthCheckGracePeriodSeconds: 300
       CapacityProviderStrategy:
         - {CapacityProvider: !Ref HostCapacity, Weight: 1}
@@ -214,6 +217,8 @@ Resources:
         - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
 
   # ── 자동 확장: 대상 1개당 요청 수 ──
+  # 이번 회차는 최소와 최대가 모두 8이라 대수가 변하지 않는다. 최소를 낮추면 바로 동작하도록 정책은 남겨 둔다.
+  # 호스트가 죽었을 때 8개로 되돌리는 일은 이 정책이 아니라 ASG와 ECS 서비스가 한다.
   Scaling:
     Type: AWS::ApplicationAutoScaling::ScalableTarget
     Properties:
@@ -229,9 +234,9 @@ Resources:
       PolicyType: TargetTrackingScaling
       ScalingTargetId: !Ref Scaling
       TargetTrackingScalingPolicyConfiguration:
-        TargetValue: 80        # 대상 1개가 1분에 받는 요청 수. 처리량 약 120건보다 낮춰 2단계에서 더 일찍 늘린다
+        TargetValue: 90        # 대상 1개가 1분에 받는 요청 수. 기준 추론 이미지는 GPU 1대에서 1분에 약 120건을 처리한다
         ScaleOutCooldown: 30
-        ScaleInCooldown: 180   # 1단계가 5분이라, 그 사이 너무 빨리 줄이면 2단계 시작 때 대수가 모자란다
+        ScaleInCooldown: 120
         PredefinedMetricSpecification:
           PredefinedMetricType: ALBRequestCountPerTarget
           ResourceLabel: !Sub "${Alb.LoadBalancerFullName}/${Targets.TargetGroupFullName}"
